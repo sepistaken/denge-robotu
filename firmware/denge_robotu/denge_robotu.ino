@@ -67,7 +67,7 @@ const int PIN_ENB = 26, PIN_IN3 = 32, PIN_IN4 = 33;   // sag motor  (L298N OUT3-
 const int PIN_SDA = 21, PIN_SCL = 22;
 const int PIN_ENC_L = 34, PIN_ENC_R = 35;             // LM393 catal optik (tek kanal, 20 yarik)
 const int PIN_TRIG = 19, PIN_ECHO = 18;               // HC-SR04 (ECHO 1k/2k bolucu ile)
-const int PIN_OPTO = 16;                              // PC817 cikisi (su an bagli degil)
+const int PIN_OPTO = 16;                              // PC817 cikisi: 1 = sarj gerilimi var
 const int PIN_PIL = 36;                               // VP: pil + -> 100k -> VP -> 10k -> GND (VP-GND arasi 100 nF)
 
 // ----------------------------------------------------------------- sabitler
@@ -225,7 +225,15 @@ void robotAgiAc() {
   esp_wifi_set_inactive_time(WIFI_IF_AP, 10);   // bilgisayar koparsa 10 s'de fark et (motorlar durur)
   agTur = AG_ROBOT;
 }
+// Telefon uygulamasi (RobotTest) icin telemetri: TCP 24, satir basina bir JSON, TELEMETRI_MS'de bir.
+// Port 23'ten (bilgisayar) bagimsizdir: telefon baglanip kopsa da motorlar durmaz, bilgisayar baglantisi da etkilenmez.
+const uint32_t TELEMETRI_MS = 1000;      // sartname: 1 Hz
+int telemetriYaz(char *b, int n);   // tanimi durum degiskenlerinden sonra
+
 void agGorev(void *) {
+  static WiFiServer telemSunucu(24);
+  static WiFiClient telemIst;
+  uint32_t sonTelem = 0;
   static WiFiServer sunucu(23);
   static WiFiClient istemci;
   static WiFiUDP bulucu;               // bilgisayar yayinla "DENGEROBOTU?" sorar, robot yanitlar (kablosuz adres bulma)
@@ -246,8 +254,9 @@ void agGorev(void *) {
     }
     if (!sunucuAcik) {
       sunucu.begin(); sunucu.setNoDelay(true);
-      if (MDNS.begin("dengerobotu")) MDNS.addService("telnet", "tcp", 23);
+      if (MDNS.begin("dengerobotu")) { MDNS.addService("telnet", "tcp", 23); MDNS.addService("robottelemetri", "tcp", 24); }
       bulucu.begin(4210);
+      telemSunucu.begin(); telemSunucu.setNoDelay(true);
       sunucuAcik = true;
     }
     if (agTur == AG_ROBOT && WiFi.softAPgetStationNum() == 0) {
@@ -269,6 +278,18 @@ void agGorev(void *) {
           bulucu.endPacket();
         }
       }
+    }
+    // telefon telemetrisi (port 23'teki istemci olmasa da calismali, o yuzden asagidaki 'continue'dan once)
+    {   // yeni telefon baglantisi eskisinin yerini alir (telefon yeniden baglaninca eski yari-acik soket takilmasin)
+      WiFiClient yeniT = telemSunucu.accept();
+      if (yeniT) { telemIst.stop(); telemIst = yeniT; telemIst.setNoDelay(true); sonTelem = 0; }
+    }
+    if (telemIst && telemIst.connected() && millis() - sonTelem >= TELEMETRI_MS) {
+      sonTelem = millis();
+      char tb[200];
+      int tn = telemetriYaz(tb, sizeof(tb));
+      if (tn > 0) telemIst.write((const uint8_t *)tb, tn);   // cekirdek 0: yavaslasa da denge dongusunu bekletmez
+      while (telemIst.available()) telemIst.read();   // telefondan gelen veri yok sayilir (komut yolu degil)
     }
     if (!istemci || !istemci.connected()) {
       uzBagli = false;
@@ -513,6 +534,7 @@ float psiRef[2] = {0, 0};
 float xRef = 0, vRef = 0;
 // yon tutma (jiroskop): enkoderler parazitli oldugu icin sol-sag duzeltme dikey jirodan yapilir
 float yawAci = 0, gz = 0;      // rad, rad/s (yukari eksen etrafinda, sola donus +)
+float yawHedef = 0;            // rad: yon tutmanin hedefi (0 = dengeye basladigi yon). Istasyona yerlesme bunu degistirerek dondurur
 float kyawD = 0.3f;            // V/(rad/s) donus hizi sonumu (kalici degil, 'kyawd' ile degisir)
 float pertA = 0, pertV = 0; uint32_t pertSonraki = 0;
 int logMod = 0;                // 0 kapali, 1 her adim, 2 iki adimda bir
@@ -520,7 +542,148 @@ uint32_t logKayip = 0;
 uint16_t bekleSay = 0;
 uint32_t sonDongu = 0;
 
+// ----------------------------------------------------------------- telefon telemetrisi (TCP 24)
+extern volatile uint8_t dockDurum;   // istasyona yerlesme durumu (asagida)
+int pilYuzde(float v) {                  // 3S Li-ion: 9,0 V = %0, 12,6 V = %100 (kaba, dinlenme gerilimine gore)
+  int y = (int)lroundf((v - 9.0f) / (12.6f - 9.0f) * 100.0f);
+  return y < 0 ? 0 : (y > 100 ? 100 : y);
+}
+int telemetriYaz(char *b, int n) {
+  float v = pilVolt();
+  float yolM = 0.5f * (psi[0] + psi[1]) * 0.0325f;   // teker yaricapi 3,25 cm; kameradan bagimsiz ikinci mesafe olcumu
+  return snprintf(b, n, "{\"t\":%lu,\"mod\":%d,\"egim\":%.2f,\"pilV\":%.2f,\"pilYuzde\":%d,\"sarj\":%d,\"mesafe\":%.1f,\"yol\":%.3f,\"dock\":%d}\n",
+                  (unsigned long)millis(), (int)mod, th * RAD_TO_DEG, v, pilYuzde(v), digitalRead(PIN_OPTO), mesafeCm, yolM, (int)dockDurum);
+}
+
 void modAyarla(uint8_t m) { mod = (Mod)m; modBas = adim; bekleSay = 0; }
+
+// ----------------------------------------------------------------- istasyona otonom yerlesme (HC-SR04 + PC817)
+// 'dock' komutuyla, robot DENGE'deyken ve istasyonun ~30 cm yakininda, ona kabaca donukken baslar:
+//  TARA   : yerinde -45..+45 derece doner, her acida on mesafeyi kaydeder
+//  YONEL  : en yakin cismin (istasyon) ortasina doner
+//  YAKLAS : yavasca ilerler, mesafe azaldikca yavaslar, yonu jiroyla tutar
+//  YERLES : bakir pedler degip sarj gelince (PIN_OPTO=1) hafifce bastirir, 1 s sabit kalirsa motorlari keser
+//  GERI   : istasyonu kaybederse/zaman asiminda 15 cm geri cekilip yeniden tarar (en fazla 3 deneme)
+// 'dock dur' veya 'x' iptal eder. Ayarlar: 'dockayar' (bkz. yardim).
+enum DockDurum : uint8_t { DK_YOK = 0, DK_TARA_BAS, DK_TARA, DK_YONEL, DK_YAKLAS, DK_YERLES, DK_GERI, DK_BITTI, DK_HATA };
+const char *dockAd(uint8_t d) {
+  static const char *ad[] = {"yok", "tara-bas", "tara", "yonel", "yaklas", "yerles", "geri", "bitti", "hata"};
+  return d <= DK_HATA ? ad[d] : "?";
+}
+volatile uint8_t dockDurum = DK_YOK;
+struct DockAyar {
+  float taraAci = 60.0f;     // derece: her yone taranacak aci (90 derecelik yaklasma bolgesi + sonar huzmesi payi)
+  float taraHiz = 20.0f;     // derece/s: tarama donus hizi
+  float uzakHiz = 3.0f;      // rad/s (x3.25 cm/s): 15 cm'den uzakta
+  float yakinHiz = 1.5f;     // rad/s: 6-15 cm arasi
+  float sonHiz = 1.0f;       // rad/s: 6 cm'den yakin (HC-SR04 ~3 cm altini olcemez; durmayi PC817 verir)
+  float maxMesafe = 60.0f;   // cm: taramada bundan uzak okumalar istasyon sayilmaz
+  float yaklasSure = 15.0f;  // s: yaklasma zaman asimi
+} DA;
+float dockYaw0 = 0, dockEnIyiYaw = 0, dockEnAz = 1e9f;
+uint32_t dockBas = 0, dockAltBas = 0, dockOptoBas = 0;
+uint8_t dockDeneme = 0;
+float dockSonMesafe = -1;
+uint32_t dockSonOkuma = 0;
+const int DOCK_N = 160;
+float dockTaraYaw[DOCK_N], dockTaraD[DOCK_N];
+int dockTaraN = 0;
+
+float dockSaniye(uint32_t bas) { return (adim - bas) * DT; }
+void dockGec(uint8_t d) { dockDurum = d; dockAltBas = adim; outf("dock: %s\n", dockAd(d)); }
+void dockIptal(const char *neden) {
+  if (dockDurum != DK_YOK && dockDurum != DK_BITTI && dockDurum != DK_HATA) outf("dock iptal: %s\n", neden);
+  dockDurum = DK_YOK; vRef = 0;
+}
+void dockBaslat() {
+  if (mod != DENGE) { outf("dock: once robot DENGE'de olmali\n"); return; }
+  dockYaw0 = yawHedef; dockDeneme = 0; dockBas = adim; dockTaraN = 0;
+  dockGec(DK_TARA_BAS);
+}
+// yawHedef'i hedefe dogru en fazla 'hizDerS' derece/s ile yaklastirir; vardiysa true
+bool dockDon(float hedef, float hizDerS) {
+  float adimRad = hizDerS * DEG_TO_RAD * DT;
+  float fark = hedef - yawHedef;
+  if (fabsf(fark) <= adimRad) { yawHedef = hedef; return true; }
+  yawHedef += fark > 0 ? adimRad : -adimRad;
+  return false;
+}
+bool yeniMesafe(float &d) {   // HC-SR04 60 ms'de bir yeni olcum verir
+  if (trigZaman != dockSonOkuma) { dockSonOkuma = trigZaman; d = mesafeCm; return true; }
+  return false;
+}
+// DENGE adiminda cagrilir. true donerse motorlar kesilmistir (adim bitmeli).
+bool dockAdim() {
+  if (dockDurum == DK_YOK || dockDurum == DK_BITTI || dockDurum == DK_HATA) return false;
+  float tara = DA.taraAci * DEG_TO_RAD;
+  float d;
+  bool opto = digitalRead(PIN_OPTO);
+  switch (dockDurum) {
+    case DK_TARA_BAS:   // once sag uca (negatif = saga)
+      vRef = 0;
+      if (dockDon(dockYaw0 - tara, DA.taraHiz * 1.5f) && dockSaniye(dockAltBas) > 0.3f) {
+        dockTaraN = 0; dockEnAz = 1e9f; dockGec(DK_TARA);
+      }
+      break;
+    case DK_TARA: {     // saga uctan sola uca yavasca, okumalari kaydet
+      vRef = 0;
+      bool bitti = dockDon(dockYaw0 + tara, DA.taraHiz);
+      if (yeniMesafe(d) && d > 2.0f && d < DA.maxMesafe && dockTaraN < DOCK_N) {
+        dockTaraYaw[dockTaraN] = yawAci; dockTaraD[dockTaraN] = d; dockTaraN++;
+        if (d < dockEnAz) dockEnAz = d;
+      }
+      if (bitti) {
+        if (dockTaraN == 0) { outf("dock: taramada %.0f cm icinde cisim yok\n", DA.maxMesafe); vRef = 0; dockGec(DK_HATA); break; }
+        // HC-SR04'un huzmesi genis: en yakin okumanin +2 cm icindeki tum acilarin ortasi istasyonun ortasidir
+        float t = 0; int n = 0;
+        for (int i = 0; i < dockTaraN; i++) if (dockTaraD[i] <= dockEnAz + 2.0f) { t += dockTaraYaw[i]; n++; }
+        dockEnIyiYaw = t / n;
+        outf("dock: istasyon %.1f cm, yon %.1f derece (%d okuma)\n", dockEnAz, (dockEnIyiYaw - dockYaw0) * RAD_TO_DEG, dockTaraN);
+        dockGec(DK_YONEL);
+      }
+      break;
+    }
+    case DK_YONEL:
+      vRef = 0;
+      // 3 derece icine girince ya da 3 s sonra (yon tutmada kalici kucuk hata olabilir) yaklasmaya gec
+      if (dockDon(dockEnIyiYaw, DA.taraHiz * 1.5f) && dockSaniye(dockAltBas) > 0.5f &&
+          (fabsf(yawAci - dockEnIyiYaw) < 3.0f * DEG_TO_RAD || dockSaniye(dockAltBas) > 3.0f)) {
+        dockSonMesafe = dockEnAz; dockGec(DK_YAKLAS);
+      }
+      break;
+    case DK_YAKLAS:
+      if (opto) { dockOptoBas = adim; dockGec(DK_YERLES); break; }
+      // gecersiz (-1) okumada son degerle devam. 10 cm'den yakinda huzme istasyonun kenarindan kayabilir:
+      // o zaman uzak okumalari yok say, son hizla PC817 temasina kadar surun (huni raylar hizalar)
+      if (yeniMesafe(d) && d > 0 && (dockSonMesafe > 10.0f || d < dockSonMesafe + 5.0f)) dockSonMesafe = d;
+      vRef = dockSonMesafe > 15.0f ? DA.uzakHiz : (dockSonMesafe > 6.0f ? DA.yakinHiz : DA.sonHiz);
+      if (dockSonMesafe > dockEnAz + 15.0f || dockSaniye(dockAltBas) > DA.yaklasSure) {
+        outf("dock: istasyon kaybedildi/zaman asimi (%.1f cm)\n", dockSonMesafe);
+        dockGec(DK_GERI);
+      }
+      break;
+    case DK_GERI:       // ~15 cm geri (2 rad/s x 6.5 cm/rad... ~2.3 s), sonra yeniden tara
+      vRef = -2.0f;
+      if (dockSaniye(dockAltBas) > 2.3f) {
+        vRef = 0;
+        if (++dockDeneme >= 3) { outf("dock: 3 denemede yerlesemedi\n"); dockGec(DK_HATA); break; }
+        dockYaw0 = yawHedef; dockGec(DK_TARA_BAS);
+      }
+      break;
+    case DK_YERLES:     // pedlere hafif bastir; sarj 1 s kesintisiz gelirse motorlari kes (robot istasyona dayanir)
+      if (!opto) { if (dockSaniye(dockAltBas) > 0.3f) { outf("dock: temas kesildi, tekrar yaklasiliyor\n"); dockGec(DK_YAKLAS); } break; }
+      vRef = dockSaniye(dockAltBas) < 0.4f ? 0.5f : 0.0f;
+      if (dockSaniye(dockAltBas) > 1.0f) {
+        vRef = 0; motorDur(); modAyarla(BOS);
+        dockGec(DK_BITTI);
+        outf("dock: YERLESTI, sarj geliyor, motorlar durdu (toplam %.1f s)\n", dockSaniye(dockBas));
+        return true;
+      }
+      break;
+    default: break;
+  }
+  return false;
+}
 
 float ivmeAci() {
   return atan2f(A.fSg * acc[(int)A.fAx], A.upSg * acc[(int)A.upAx]);
@@ -551,6 +714,8 @@ void yardim() {
        "hiz v       : hedef teker hizi rad/s (denge sirasinda)\n"
        "vbus V | vdrop V | vmax V | olu Vsol Vsag | tau s : guc/motor/filtre ayarlari\n"
        "pil         : pil gerilimi              pil V    : olcumu multimetredeki degere gore duzelt\n"
+       "dock        : istasyona otonom yerles (DENGE'de, istasyona ~30 cm)   dock dur : iptal   dock ? : durum\n"
+       "dockayar a u y s : tarama acisi (derece), uzak/yakin/son yaklasma hizi (rad/s)\n"
        "ag          : bagli oldugu ag            ag robot|oto : kendi agina gec / bilinen aglari ara\n"
        "log 0|1|2   : seri kayit kapali / 200 Hz / 100 Hz      fabrika : varsayilanlara don\n\n");
 }
@@ -592,7 +757,21 @@ void komut(char *s) {
   int sayi = n - 1;
   String c(ad); c.toLowerCase();
 
-  if (c == "x" || c == "dur") { motorDur(); modAyarla(BOS); outf("DUR\n"); return; }
+  if (c == "x" || c == "dur") { dockIptal("dur komutu"); motorDur(); modAyarla(BOS); outf("DUR\n"); return; }
+  if (c == "dock") {
+    String k(kelime); k.toLowerCase();
+    if (k == "dur") { dockIptal("kullanici"); return; }
+    if (k == "?") { outf("dock: %s  mesafe=%.1f cm  opto=%d  yon=%.1f/%.1f derece  deneme=%d\n", dockAd(dockDurum), mesafeCm,
+                         digitalRead(PIN_OPTO), yawAci * RAD_TO_DEG, yawHedef * RAD_TO_DEG, dockDeneme); return; }
+    dockBaslat(); return;
+  }
+  if (c == "dockayar") {   // dockayar <taraAci derece> <uzakHiz> <yakinHiz> <sonHiz>   (hizlar rad/s; 1 rad/s = 3.25 cm/s)
+    if (sayi >= 1) DA.taraAci = constrain(a[0], 10.0f, 90.0f);
+    if (sayi >= 2) DA.uzakHiz = constrain(a[1], 0.3f, 6.0f);
+    if (sayi >= 3) DA.yakinHiz = constrain(a[2], 0.3f, 6.0f);
+    if (sayi >= 4) DA.sonHiz = constrain(a[3], 0.3f, 6.0f);
+    outf("dock ayar: tara=%.0f derece  hiz uzak/yakin/son=%.1f/%.1f/%.1f rad/s\n", DA.taraAci, DA.uzakHiz, DA.yakinHiz, DA.sonHiz); return;
+  }
   if (c == "?" || c == "yardim") { yardim(); return; }
   if (c == "durum") { durumYaz(); return; }
   if (c == "log") { logMod = sayi >= 1 ? (int)a[0] : 1; if (logMod)
@@ -875,13 +1054,14 @@ void adimCalis(uint32_t simdi) {
       motorDur();
       if (fabsf(th) < BASLAMA && fabsf(dth) < 0.5f) bekleSay++; else bekleSay = 0;
       if (bekleSay >= 60) {
-        psiRef[0] = psi[0]; psiRef[1] = psi[1]; xRef = 0; yawAci = 0;
+        psiRef[0] = psi[0]; psiRef[1] = psi[1]; xRef = 0; yawAci = 0; yawHedef = 0; vRef = 0;
         modAyarla(DENGE); outf("DENGE basladi\n");
       }
       break;
 
     case DENGE: {
-      if (fabsf(th) > DEVRILME) { motorDur(); modAyarla(DENGE_BEKLE); outf("devrildi -> motorlar kesildi. Tekrar dik tut.\n"); break; }
+      if (fabsf(th) > DEVRILME) { dockIptal("devrildi"); motorDur(); modAyarla(DENGE_BEKLE); outf("devrildi -> motorlar kesildi. Tekrar dik tut.\n"); break; }
+      if (dockAdim()) break;   // istasyona yerlesme vRef/yawHedef'i surer; yerlesince motorlari keser
       float pL = psi[0] - psiRef[0], pR = psi[1] - psiRef[1];
       float phi = 0.5f * (pL + pR) + th;
       float dphi = 0.5f * (w[0] + w[1]) + dth;
@@ -891,7 +1071,7 @@ void adimCalis(uint32_t simdi) {
       float V = A.k[0] * th + A.k[1] * dth + A.k[2] * (phi - xRef) + A.k[3] * (dphi - vRef) + pertV;
       // yon tutma: robot sola donerse (yawAci > 0) sol teker hizlanir (Vt > 0) ve robot saga geri doner
       yawAci += gz * DT;
-      float Vt = A.kyaw * yawAci + kyawD * gz;
+      float Vt = A.kyaw * (yawAci - yawHedef) + kyawD * gz;
       Vt = constrain(Vt, -1.5f, 1.5f);
       motorV(0, V + Vt, true);
       motorV(1, V - Vt, true);

@@ -60,6 +60,47 @@ Kod robotta şu anda çalışan sürümdür. 271 saniyelik test 6 Aralık'ta bu 
 
 Wi-Fi adları ve parolalar koda yazılmaz; `wifi_ayar.h`, `hotspot_ayar.h` ve `ota_ayar.h` dosyalarından gelir. Bu dosyalar depoda yoktur; yerlerine doldurulacak `.ornek.h` şablonları vardır (bkz. [Ana sayfa](../README.md#kodu-derlemek-için)).
 
+## Telefon uygulaması için telemetri (TCP 24)
+
+Robot, telefondaki test uygulamasına **TCP 24** portundan saniyede bir (1 Hz) tek satırlık bir JSON gönderir:
+
+```json
+{"t":123456,"mod":2,"egim":-0.84,"pilV":11.42,"pilYuzde":67,"sarj":1,"mesafe":35.2,"yol":0.412,"dock":0}
+```
+
+| Alan | Anlamı |
+|---|---|
+| `t` | robotun açılıştan beri geçen süresi (ms) |
+| `mod` | çalışma modu (2 = DENGE) |
+| `egim` | eğim açısı (derece) |
+| `pilV`, `pilYuzde` | pil gerilimi (V) ve yaklaşık doluluk (3S: 9,0 V = %0, 12,6 V = %100) |
+| `sarj` | PC817'den şarj sinyali (1 = şarj gerilimi var) |
+| `mesafe` | HC-SR04 ön mesafe (cm, -1 = geçersiz) |
+| `yol` | enkoderlerden ölçülen yol (m), kameradan bağımsız ikinci ölçüm |
+| `dock` | istasyona yerleşme durumu (0 yok, 1-2 tarama, 3 yönelme, 4 yaklaşma, 5 yerleşme, 6 geri, 7 bitti, 8 hata) |
+
+- Port 23'ten (bilgisayar) bağımsızdır: telefon bağlanıp kopsa da motorlar durmaz.
+- Telefon robotu UDP 4210 (`DENGEROBOTU?`) ile ya da `dengerobotu.local` adıyla bulur.
+
+## İstasyona otonom yerleşme (HC-SR04 + PC817)
+
+Robot dengedeyken ve istasyonun ~30 cm yakınındayken `dock` komutuyla başlar; insan ya da eldiven yönlendirmesi gerekmez:
+
+1. **TARA**: yerinde -60°..+60° döner, her açıda HC-SR04 mesafesini kaydeder.
+2. **YÖNEL**: en yakın cismin (istasyon) ortasına döner (sonar huzmesi geniş olduğu için en kısa okumanın +2 cm içindeki açıların ortası alınır).
+3. **YAKLAŞ**: yavaşça ilerler, mesafe azaldıkça yavaşlar, yönü jiroyla tutar. 10 cm'den yakında sonar yerine huni raylara ve temasa güvenir.
+4. **YERLEŞ**: pedler değip PC817 şarj sinyali verince hafifçe bastırır; sinyal 1 s kesintisiz gelirse motorları keser, robot istasyona dayanır.
+5. **GERİ**: istasyonu kaybederse ya da 15 s'de ulaşamazsa ~15 cm geri çekilip yeniden tarar (en fazla 3 deneme).
+
+| Komut | İşlev |
+|---|---|
+| `dock` | yerleşmeyi başlat |
+| `dock dur` / `x` | iptal |
+| `dock ?` | durum, mesafe, opto, gerçek/hedef yön |
+| `dockayar a u y s` | tarama açısı (°), uzak/yakın/son yaklaşma hızı (rad/s; 1 rad/s = 3,25 cm/s) |
+
+Dönebilmek için yön tutmaya bir hedef açı (`yawHedef`) eklendi; dengeye başlarken 0'dır, normal çalışmada davranış değişmez.
+
 ## Kodun tamamı
 
 ```cpp
